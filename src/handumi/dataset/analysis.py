@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -407,22 +408,22 @@ def dataset_payload_manifest(root: str | Path) -> dict[str, Any]:
     if episodes.is_dir():
         paths.update(path for path in episodes.rglob("*") if path.is_file())
 
-    records: list[tuple[str, int, str]] = []
-    total_bytes = 0
-    for path in sorted(paths):
-        relative = path.relative_to(dataset_root).as_posix()
-        digest = hashlib.sha256()
+    def hash_file(path: Path) -> tuple[str, int, str]:
         with path.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(block)
-        size = path.stat().st_size
-        total_bytes += size
-        records.append((relative, size, digest.hexdigest()))
+            digest = hashlib.file_digest(handle, "sha256")
+        relative = path.relative_to(dataset_root).as_posix()
+        return relative, path.stat().st_size, digest.hexdigest()
+
     manifest = hashlib.sha256()
-    for relative, size, digest in records:
-        manifest.update(f"{relative}\0{size}\0{digest}\n".encode())
+    total_bytes = 0
+    # Hash independent video shards concurrently. map yields the input order,
+    # so the manifest is identical even when reads finish out of order.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for relative, size, digest in pool.map(hash_file, sorted(paths)):
+            total_bytes += size
+            manifest.update(f"{relative}\0{size}\0{digest}\n".encode())
     return {
-        "files": len(records),
+        "files": len(paths),
         "bytes": total_bytes,
         "sha256": manifest.hexdigest(),
     }

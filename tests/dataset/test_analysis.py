@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 from handumi.dataset.analysis import (
     analyze_dataset,
+    dataset_payload_manifest,
     load_analysis_report,
     render_analysis_markdown,
     write_analysis_report,
@@ -103,3 +105,29 @@ def test_analysis_merges_quality_rejections_and_round_trips_report(
     # The producer is named so a merged review says which dimension objected.
     assert finding["source"] == "quality"
     assert load_analysis_report(report_path) == report
+
+
+def test_manifest_matches_serial_digest_and_ignores_sidecars(tmp_path: Path) -> None:
+    files = {
+        "videos/right/chunk-000/file-000.mp4": b"right",
+        "meta/episodes/chunk-000/file-000.parquet": b"metadata",
+        "meta/info.json": b"{}",
+        "data/chunk-000/file-000.parquet": b"state" * 300_000,
+        "audio/episode-000.wav": b"",
+    }
+    for name, data in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    (tmp_path / "meta/handumi_quality.json").write_bytes(b"mutable")
+
+    serial = hashlib.sha256()
+    for name, data in sorted(files.items()):
+        digest = hashlib.sha256(data).hexdigest()
+        serial.update(f"{name}\0{len(data)}\0{digest}\n".encode())
+
+    assert dataset_payload_manifest(tmp_path) == {
+        "files": len(files),
+        "bytes": sum(map(len, files.values())),
+        "sha256": serial.hexdigest(),
+    }
