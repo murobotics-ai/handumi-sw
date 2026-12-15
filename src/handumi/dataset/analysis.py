@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from handumi.dataset.paths import portable_path
@@ -508,6 +509,24 @@ def _core_feature_statistics(root: Path, info: dict[str, Any]) -> dict[str, Any]
     return result
 
 
+def _vector_matrix(column: pa.ChunkedArray) -> np.ndarray:
+    """Read dense numeric vectors without creating a Python object per value."""
+    kind = column.type
+    if len(column) and not column.null_count and (
+        pa.types.is_fixed_size_list(kind)
+        or pa.types.is_list(kind)
+        or pa.types.is_large_list(kind)
+    ):
+        # Flatten only rectangular data. A reshape alone could silently move
+        # values from one frame to another when list lengths differ.
+        rows = column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()
+        lengths = rows.value_lengths().to_numpy()
+        if lengths.min() == lengths.max() and pa.types.is_floating(kind.value_type):
+            values = rows.flatten().to_numpy(zero_copy_only=False)
+            return np.asarray(values, dtype=np.float64).reshape(len(column), -1)
+    return np.asarray(column.to_pylist(), dtype=np.float64)
+
+
 def _state_action_alignment(root: Path, info: dict[str, Any]) -> dict[str, Any]:
     features = info.get("features", {})
     state = features.get("observation.state")
@@ -525,9 +544,10 @@ def _state_action_alignment(root: Path, info: dict[str, Any]) -> dict[str, Any]:
     max_difference = 0.0
     finite_difference_found = False
     for path in data_files:
-        table = pq.read_table(path, columns=["observation.state", "action"])
-        states = np.asarray(table["observation.state"].to_pylist(), dtype=np.float64)
-        actions = np.asarray(table["action"].to_pylist(), dtype=np.float64)
+        with pq.ParquetFile(path) as shard:
+            table = shard.read(columns=["observation.state", "action"])
+        states = _vector_matrix(table["observation.state"])
+        actions = _vector_matrix(table["action"])
         rows += len(states)
         finite = np.isfinite(states).all(axis=1) & np.isfinite(actions).all(axis=1)
         finite_rows += int(finite.sum())
