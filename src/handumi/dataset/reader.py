@@ -177,26 +177,36 @@ def load_raw_episode(
     table = dataset.hf_dataset
     if source not in table.column_names:
         raise ValueError(f"Dataset has no {source!r} feature.")
-    states = np.asarray(table[source], dtype=np.float32)
-    if states.ndim != 2 or states.shape[1] != 16:
-        width = states.shape[1] if states.ndim == 2 else states.shape
-        raise ValueError(
-            f"Expected raw HandUMI state width 16 in {source!r}, got {width}."
-        )
-    if len(states) == 0:
-        raise ValueError(f"Episode {episode} is empty.")
-
     prefixes = (
         "observation.tracking.",
         "observation.feetech.",
         "observation.camera.",
         "observation.sync.",
     )
+    signal_keys = [
+        key
+        for key in table.column_names
+        if key == "observation.valid" or key.startswith(prefixes)
+    ]
+    # LeRobot's transform runs on every column for each row access. Project
+    # away images and bound the number of temporary tensors on long recordings.
+    if len(table) == 0:
+        raise ValueError(f"Episode {episode} is empty.")
+    parts: dict[str, list[np.ndarray]] = {key: [] for key in [source, *signal_keys]}
+    for batch in table.select_columns(list(parts)).iter(batch_size=1024):
+        for key in parts:
+            parts[key].append(np.asarray(batch[key]))
+    arrays = {key: np.concatenate(chunks) for key, chunks in parts.items()}
+    states = np.asarray(arrays[source], dtype=np.float32)
+    if states.ndim != 2 or states.shape[1] != 16:
+        width = states.shape[1] if states.ndim == 2 else states.shape
+        raise ValueError(
+            f"Expected raw HandUMI state width 16 in {source!r}, got {width}."
+        )
+
     signals: dict[str, np.ndarray] = {}
-    for key in table.column_names:
-        if key != "observation.valid" and not key.startswith(prefixes):
-            continue
-        values = np.asarray(table[key])
+    for key in signal_keys:
+        values = arrays[key]
         if values.ndim == 2 and values.shape[1] == 1:
             values = values[:, 0]
         signals[key] = values

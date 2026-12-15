@@ -91,3 +91,59 @@ def test_ensure_metadata_still_limits_the_download_to_meta(tmp_path, monkeypatch
     monkeypatch.setattr("handumi.dataset.reader._download_hub_snapshot", fake_download)
     ensure_metadata(repo_id="murobotics/meta-fetch", root=dest)
     assert seen == [["meta/**"]]
+
+
+def test_load_raw_episode_batches_only_diagnostics(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
+    from datasets import Dataset
+    from lerobot.datasets.io_utils import hf_transform_to_torch
+
+    from handumi.dataset.raw import (
+        HANDUMI_CAPTURE_SCHEMA,
+        HANDUMI_STATE_SEMANTICS,
+        HANDUMI_TRACKING_SCHEMA,
+    )
+    from handumi.dataset.reader import load_raw_episode
+
+    info = {
+        "handumi": {
+            "tracking_schema": HANDUMI_TRACKING_SCHEMA,
+            "capture_schema": HANDUMI_CAPTURE_SCHEMA,
+            "state_semantics": HANDUMI_STATE_SEMANTICS,
+            "sources": {},
+        }
+    }
+    count = 1025
+    order = np.arange(count)[::-1]
+    states = np.arange(count * 16, dtype=np.float32).reshape(count, 16)
+    clock = 2**55 + np.arange(count, dtype=np.int64)
+    table = Dataset.from_dict(
+        {
+            "action": states,
+            "observation.valid": [[1] * 8] * count,
+            "observation.tracking.device_time_ns": clock[:, None],
+            "observation.images.workspace": ["unused"] * count,
+        }
+    ).select(order.tolist())
+    calls = []
+
+    def transform(batch):
+        assert "observation.images.workspace" not in batch
+        calls.append(len(batch["action"]))
+        return hf_transform_to_torch(batch)
+
+    table.set_transform(transform)
+    dataset = SimpleNamespace(meta=SimpleNamespace(info=info), fps=20, hf_dataset=table)
+    monkeypatch.setattr("handumi.dataset.reader.open_dataset", lambda *a, **kw: dataset)
+
+    result = load_raw_episode(episode=0, source="action")
+
+    assert calls == [1024, 1]
+    assert result.fps == 20
+    np.testing.assert_array_equal(result.states, states[order], strict=True)
+    np.testing.assert_array_equal(
+        result.signals["observation.tracking.device_time_ns"], clock[order], strict=True
+    )
+    assert result.signals["observation.valid"].shape == (count, 8)
