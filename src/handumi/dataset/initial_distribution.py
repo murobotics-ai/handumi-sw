@@ -184,18 +184,20 @@ def _first_states(root: Path) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError(f"Dataset has no data Parquet files under {root / 'data'}")
     first_by_episode: dict[int, tuple[int, np.ndarray]] = {}
     for path in files:
-        table = pq.read_table(path, columns=["episode_index", "frame_index", STATE_KEY])
+        with pq.ParquetFile(path) as shard:
+            table = shard.read(columns=["episode_index", "frame_index", STATE_KEY])
         episodes = table["episode_index"].to_pylist()
         frames = table["frame_index"].to_pylist()
-        states = table[STATE_KEY].to_pylist()
-        for episode, frame, state in zip(episodes, frames, states, strict=True):
+        # Keep vectors in Arrow until a frame can contribute to the report.
+        states = table[STATE_KEY]
+        for row, (episode, frame) in enumerate(zip(episodes, frames, strict=True)):
             episode_index = int(episode)
             frame_index = int(frame)
             previous = first_by_episode.get(episode_index)
             if previous is None or frame_index < previous[0]:
                 first_by_episode[episode_index] = (
                     frame_index,
-                    np.asarray(state, dtype=np.float64),
+                    np.asarray(states[row].as_py(), dtype=np.float64),
                 )
     if not first_by_episode:
         raise ValueError("Dataset contains no episode rows")

@@ -129,3 +129,28 @@ def test_distribution_rejects_missing_episodes(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Joint data is incomplete"):
         initial_distribution(root)
+
+
+def test_distribution_preserves_first_minimum_across_shards(tmp_path: Path) -> None:
+    width = canonical_joint_layout(load_embodiment("piper")).size
+    root = tmp_path / "shuffled"
+    _joint_dataset(root, [np.zeros(width), np.zeros(width)])
+    for shard, rows in enumerate(
+        [
+            [(1, 7, 70), (0, 2, 20), (1, 3, 30)],
+            [(0, 2, 99), (1, 1, 10), (0, 4, 40)],
+        ]
+    ):
+        pd.DataFrame(
+            {
+                "episode_index": [episode for episode, _, _ in rows],
+                "frame_index": [frame for _, frame, _ in rows],
+                "observation.state": [[value] * width for _, _, value in rows],
+            }
+        ).to_parquet(root / "data" / "chunk-000" / f"file-{shard:03d}.parquet")
+
+    report = initial_distribution(root)
+
+    assert report["distribution"]["mean"] == [15.0] * width
+    assert report["recommended"]["nearest_to_mean"]["episode_index"] == 0
+    assert report["recommended"]["nearest_to_mean"]["values"] == [20.0] * width
