@@ -183,20 +183,25 @@ def _first_states(root: Path) -> tuple[np.ndarray, np.ndarray]:
     if not files:
         raise ValueError(f"Dataset has no data Parquet files under {root / 'data'}")
     first_by_episode: dict[int, tuple[int, np.ndarray]] = {}
+    columns = ["episode_index", "frame_index", STATE_KEY]
     for path in files:
-        table = pq.read_table(path, columns=["episode_index", "frame_index", STATE_KEY])
-        episodes = table["episode_index"].to_pylist()
-        frames = table["frame_index"].to_pylist()
-        states = table[STATE_KEY].to_pylist()
-        for episode, frame, state in zip(episodes, frames, states, strict=True):
-            episode_index = int(episode)
-            frame_index = int(frame)
-            previous = first_by_episode.get(episode_index)
-            if previous is None or frame_index < previous[0]:
-                first_by_episode[episode_index] = (
-                    frame_index,
-                    np.asarray(state, dtype=np.float64),
-                )
+        with pq.ParquetFile(path) as parquet:
+            for batch in parquet.iter_batches(batch_size=8192, columns=columns):
+                episodes = batch["episode_index"].to_numpy(zero_copy_only=False)
+                frames = batch["frame_index"].to_numpy(zero_copy_only=False)
+                states = batch[STATE_KEY]
+                for row, (episode, frame) in enumerate(
+                    zip(episodes, frames, strict=True)
+                ):
+                    episode_index = int(episode)
+                    frame_index = int(frame)
+                    previous = first_by_episode.get(episode_index)
+                    if previous is None or frame_index < previous[0]:
+                        # Copy only candidate starts so the batch can be released.
+                        first_by_episode[episode_index] = (
+                            frame_index,
+                            np.asarray(states[row].as_py(), dtype=np.float64),
+                        )
     if not first_by_episode:
         raise ValueError("Dataset contains no episode rows")
     indices = np.asarray(sorted(first_by_episode), dtype=np.int64)

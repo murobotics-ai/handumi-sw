@@ -11,6 +11,7 @@ import yaml
 from handumi.dataset.canonical import canonical_joint_layout
 from handumi.dataset.external_layouts import BI_PIPER_FOLLOWER, from_canonical
 from handumi.dataset.initial_distribution import (
+    _first_states,
     initial_distribution,
     write_initial_distribution,
 )
@@ -129,3 +130,29 @@ def test_distribution_rejects_missing_episodes(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Joint data is incomplete"):
         initial_distribution(root)
+
+
+def test_first_states_use_earliest_frame_across_files_and_batches(
+    tmp_path: Path,
+) -> None:
+    chunk = tmp_path / "data" / "chunk-000"
+    chunk.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "episode_index": [1, 0, 1],
+            "frame_index": [3, 0, 2],
+            "observation.state": [[30.0], [1.0], [20.0]],
+        }
+    ).to_parquet(chunk / "file-000.parquet", index=False)
+    pd.DataFrame(
+        {
+            "episode_index": [0] * 8192 + [1, 1],
+            "frame_index": list(range(1, 8193)) + [0, 0],
+            "observation.state": [[42.0]] * 8192 + [[2.0], [99.0]],
+        }
+    ).to_parquet(chunk / "file-001.parquet", index=False)
+
+    indices, states = _first_states(tmp_path)
+
+    np.testing.assert_array_equal(indices, [0, 1])
+    np.testing.assert_array_equal(states, [[1.0], [2.0]])
