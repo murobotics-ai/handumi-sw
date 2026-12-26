@@ -4,6 +4,7 @@ import os
 
 import pytest
 
+from handumi.dataset import parallel
 from handumi.dataset.parallel import (
     MIN_EPISODES_PER_JOB,
     describe_jobs,
@@ -41,23 +42,41 @@ def test_sequential_path_runs_in_the_calling_process() -> None:
     assert seen == [3, 1, 2]
 
 
-def test_jobs_default_leaves_room_for_the_solver_threads() -> None:
-    cores = os.cpu_count() or 1
+def test_jobs_default_leaves_room_for_the_solver_threads(monkeypatch) -> None:
+    cores = 24
+    monkeypatch.setattr(os, "cpu_count", lambda: cores)
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
     resolved = resolve_jobs(None, 1000)
     assert resolved == max(1, cores // 3)
 
 
-def test_jobs_never_exceed_the_work_or_the_machine() -> None:
-    cores = os.cpu_count() or 1
+def test_jobs_never_exceed_the_work_or_the_machine(monkeypatch) -> None:
+    cores = 6
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: set(range(cores)), raising=False
+    )
+    assert resolve_jobs(None, 1000) == 2
     assert resolve_jobs(1000, 1000) == cores
     assert resolve_jobs(8, 40) <= 8
 
 
-def test_small_datasets_stay_sequential() -> None:
+def test_small_datasets_stay_sequential(monkeypatch) -> None:
     """Each worker pays a JIT compilation before its first episode."""
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: set(range(8)), raising=False
+    )
     assert resolve_jobs(8, 1) == 1
     assert resolve_jobs(8, MIN_EPISODES_PER_JOB - 1) == 1
     assert resolve_jobs(8, MIN_EPISODES_PER_JOB * 2) == 2
+
+
+def test_worker_threads_share_the_affinity_mask(monkeypatch) -> None:
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: {2, 4, 6, 8}, raising=False
+    )
+    assert parallel._worker_threads(2) == 2
 
 
 def test_no_episodes_needs_no_workers() -> None:
