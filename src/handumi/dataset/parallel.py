@@ -41,6 +41,22 @@ THREADS_PER_WORKER: int | None = 1
 _STATE: dict[str, Any] = {}
 
 
+def _available_cpus() -> int:
+    """Count CPUs allowed by the scheduler, including taskset and cpuset limits."""
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            return len(os.sched_getaffinity(0)) or 1
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
+def _worker_threads(jobs: int) -> int:
+    if THREADS_PER_WORKER is None:
+        return 0
+    return max(1, _available_cpus() // jobs)
+
+
 def resolve_jobs(requested: int | None, episode_count: int) -> int:
     """Pick a worker count, and say when parallelism cannot pay for itself.
 
@@ -54,7 +70,7 @@ def resolve_jobs(requested: int | None, episode_count: int) -> int:
         raise ValueError(f"--jobs must be at least 1, got {requested}")
     if episode_count <= 0:
         return 1
-    available = os.cpu_count() or 1
+    available = _available_cpus()
     if requested is None:
         requested = max(1, available // 3)
     capped = min(requested, episode_count, available)
@@ -112,7 +128,7 @@ def map_episodes(
             results.append(value)
         return results
 
-    threads = 0 if THREADS_PER_WORKER is None else max(1, (os.cpu_count() or jobs) // jobs)
+    threads = _worker_threads(jobs)
     context = mp.get_context("spawn")
     from concurrent.futures import ProcessPoolExecutor
 
