@@ -451,7 +451,6 @@ def test_cached_solve_is_refused_when_solver_settings_differ(tmp_path: Path) -> 
 
     from handumi.dataset.screening import (
         load_cached_solve,
-        solve_cache_path,
         solver_signature,
     )
 
@@ -461,11 +460,8 @@ def test_cached_solve_is_refused_when_solver_settings_differ(tmp_path: Path) -> 
     path = _write_report(root, robot="piper")
     payload = json.loads(path.read_text(encoding="utf-8"))
     payload["solver_signature"] = signature
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    np.savez_compressed(
-        solve_cache_path(root, "piper"),
-        **{"0/qpos": np.zeros((4, 3), dtype=np.float32)},
-    )
+    payload["_solves"] = {"0/qpos": np.zeros((4, 3), dtype=np.float32)}
+    write_screening_report(path, payload)
 
     assert load_cached_solve(root, robot="piper", episode=0, signature=signature)
     # A different retarget mode, and a different table, must both miss.
@@ -482,3 +478,93 @@ def test_cached_solve_is_refused_when_solver_settings_differ(tmp_path: Path) -> 
     )
     # An episode the screening never solved is not in the cache.
     assert load_cached_solve(root, robot="piper", episode=2, signature=signature) is None
+
+
+def test_conversion_indexes_solve_cache_once_and_reads_only_requested_episodes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from zipfile import ZipFile
+
+    from handumi.dataset.screening import open_solve_cache
+
+    root = _write_dataset(tmp_path)
+    path = _write_report(root, robot="piper")
+    payload = json.loads(path.read_text())
+    payload["solver_signature"] = "matched"
+    payload["_solves"] = {
+        "1/qpos": np.array([1.0]),
+        "1/gripper_source": np.array(["recorded"]),
+        "10/qpos": np.array([10.0]),
+        "2/gripper_source": np.array(["incomplete"]),
+        "3/qpos": np.array([object()]),
+    }
+    write_screening_report(path, payload)
+
+    reads = []
+    original_open = ZipFile.open
+
+    def track_open(self, name, *args, **kwargs):
+        reads.append(name)
+        return original_open(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(ZipFile, "open", track_open)
+    with open_solve_cache(root, robot="piper", signature="matched") as cache:
+        assert cache is not None
+        assert 1 in cache and 10 in cache and 2 not in cache and 4 not in cache
+        assert cache.load(2) is None and cache.load(4) is None
+        assert not reads
+        solve = cache.load(1)
+        assert solve is not None
+        np.testing.assert_array_equal(solve["qpos"], [1.0])
+        np.testing.assert_array_equal(solve["gripper_source"], ["recorded"])
+        assert sorted(reads) == ["1/gripper_source.npy", "1/qpos.npy"]
+        assert cache.load(3) is None  # Never unpickle arrays.
+        assert cache.load(10) is not None
+    with open_solve_cache(root, robot="piper", signature="stale") as stale:
+        assert stale is None
+
+
+def test_partial_cache_plans_only_missing_solves(tmp_path: Path, monkeypatch) -> None:
+    from argparse import Namespace
+
+    from handumi.dataset import parallel
+    from handumi.dataset.screening import open_solve_cache
+    from handumi.scripts import conversion
+    from handumi.scripts.replay import replay_in_sim
+
+    root = _write_dataset(tmp_path)
+    write_screening_report(
+        screening_report_path(root, "piper"),
+        {"solver_signature": "matched", "_solves": {"1/qpos": np.array([1])}},
+    )
+    args = Namespace(root=root, embodiment="piper")
+
+    def map_missing(episodes, *, setup, setup_kwargs, task, jobs):
+        assert jobs == 2 and episodes == [0, 2]
+        state = setup(**setup_kwargs)
+        return [task(i, state) for i in episodes]
+
+    def replay_args(options, episode):
+        assert options is args
+        return Namespace(episode=episode)
+
+    monkeypatch.setattr(parallel, "resolve_jobs", lambda *_: 2)
+    monkeypatch.setattr(parallel, "map_episodes", map_missing)
+    monkeypatch.setattr(conversion, "_replay_args_for_episode", replay_args)
+    monkeypatch.setattr(
+        replay_in_sim, "solve_episode", lambda item: {"qpos": np.array([item.episode])}
+    )
+    with open_solve_cache(root, robot="piper", signature="matched") as cache:
+        assert cache is not None
+        args.presolved = conversion.presolve_episodes(
+            args, [0, 1, 2], jobs=2, cache=cache
+        )
+        args.solve_cache = cache
+        monkeypatch.setattr(
+            replay_in_sim, "solve_episode", lambda _: pytest.fail("duplicate solve")
+        )
+        for i in (0, 1, 2):
+            result = conversion._solve_with_replay_pipeline(
+                args=args, source_episode_index=i
+            )
+            np.testing.assert_array_equal(result["qpos"], [i])

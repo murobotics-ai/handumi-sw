@@ -32,6 +32,7 @@ import hashlib
 import json
 import shutil
 import sys
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -70,9 +71,10 @@ from handumi.dataset.raw import (
 )
 from handumi.dataset.reader import dataset_root_from_repo_id, handumi_metadata
 from handumi.dataset.screening import (
+    SolveCache,
     evaluate_screening_gate,
     format_gate_guidance,
-    load_cached_solve,
+    open_solve_cache,
     solver_signature,
 )
 from handumi.dataset.tabular import row_scalar
@@ -950,18 +952,18 @@ def _write_gripper_joints(
 # ---------------------------------------------------------------------------
 
 
-def _presolve_worker_state(**_: object) -> dict[str, object]:
-    """Nothing shared to build: solve_episode caches the embodiment per process."""
-    return {}
+def _presolve_worker_state(*, args: argparse.Namespace) -> dict[str, Any]:
+    """Spawned workers need the solver options, never the open archive."""
+    return {"args": args}
 
 
-def _presolve_one(episode: int, _state: dict[str, object]) -> dict[str, object]:
+def _presolve_one(episode: int, state: dict[str, Any]) -> dict[str, object]:
     import contextlib
     import io
 
     from handumi.scripts.replay.replay_in_sim import solve_episode as _solve
 
-    args = _PRESOLVE_ARGS["args"]
+    args = state["args"]
     replay_args = _replay_args_for_episode(args, episode)
     captured = io.StringIO()
     try:
@@ -979,32 +981,12 @@ def _presolve_one(episode: int, _state: dict[str, object]) -> dict[str, object]:
     }
 
 
-_PRESOLVE_ARGS: dict[str, Any] = {}
-
-
-def _cached_solve_for(
-    args: argparse.Namespace, episode: int
-) -> dict[str, np.ndarray] | None:
-    """The screening solve for this episode, when it is still valid."""
-    if args.no_solve_cache:
-        return None
-    selection = getattr(args, "deployment_selection", None)
-    return load_cached_solve(
-        args.root,
-        robot=args.embodiment,
-        episode=episode,
-        signature=solver_signature(
-            _replay_args_for_episode(args, episode),
-            deployment_path=selection.path if selection is not None else None,
-        ),
-    )
-
-
 def presolve_episodes(
     args: argparse.Namespace,
     episodes: list[int],
     *,
     jobs: int | None,
+    cache: SolveCache | None = None,
 ) -> dict[int, dict[str, np.ndarray]]:
     """Solve the episodes the screening cache does not already hold.
 
@@ -1016,22 +998,17 @@ def presolve_episodes(
     """
     from handumi.dataset.parallel import describe_jobs, map_episodes, resolve_jobs
 
-    missing = [
-        episode
-        for episode in episodes
-        if _cached_solve_for(args, episode) is None
-    ]
+    missing = [episode for episode in episodes if cache is None or episode not in cache]
     if not missing:
         return {}
     workers = resolve_jobs(jobs, len(missing))
     if workers <= 1:
         return {}
     print(f"[convert] pre-solving {describe_jobs(workers, len(missing))}")
-    _PRESOLVE_ARGS["args"] = args
     results = map_episodes(
         missing,
         setup=_presolve_worker_state,
-        setup_kwargs={},
+        setup_kwargs={"args": args},
         task=_presolve_one,
         jobs=workers,
     )
@@ -1093,22 +1070,9 @@ def _solve_with_replay_pipeline(
         solve_episode as solve_replay_episode,
     )
 
-    replay_args = _replay_args_for_episode(args, source_episode_index)
-    # Screening already solved every episode with this solver; repeating it here
-    # doubles the IK cost of the pipeline for an identical result. The cached
-    # trajectory is only used when the solver settings match exactly, and the
-    # gate has already refused a stale dataset or robot geometry.
-    if not args.no_solve_cache:
-        selection = getattr(args, "deployment_selection", None)
-        cached = load_cached_solve(
-            args.root,
-            robot=args.embodiment,
-            episode=source_episode_index,
-            signature=solver_signature(
-                replay_args,
-                deployment_path=selection.path if selection is not None else None,
-            ),
-        )
+    cache: SolveCache | None = getattr(args, "solve_cache", None)
+    if cache is not None:
+        cached = cache.load(source_episode_index)
         if cached is not None:
             print(
                 f"[convert] reusing the screened solve for episode "
@@ -1118,7 +1082,7 @@ def _solve_with_replay_pipeline(
     presolved = getattr(args, "presolved", {}).get(source_episode_index)
     if presolved is not None:
         return presolved
-    return solve_replay_episode(replay_args)
+    return solve_replay_episode(_replay_args_for_episode(args, source_episode_index))
 
 
 def _canonical_command_states_from_rollout(
@@ -1373,6 +1337,11 @@ def _write_converted_dataset_readme(
 
 
 def main() -> None:
+    with ExitStack() as resources:
+        _convert(resources)
+
+
+def _convert(resources: ExitStack) -> None:
     raw_argv = list(sys.argv[1:])
     show_advanced = "--help-advanced" in raw_argv
     raw_argv = [value for value in raw_argv if value != "--help-advanced"]
@@ -1537,8 +1506,23 @@ def main() -> None:
             parser.error(f"Could not load quality config: {exc}")
 
     args.presolved = {}
-    if args.retarget_mode == "absolute-table":
-        args.presolved = presolve_episodes(args, list(episode_indices), jobs=args.jobs)
+    if args.retarget_mode == "absolute-table" and episode_indices:
+        # The signature covers settings common to every episode. Index the
+        # archive once without inflating trajectories just to plan the work.
+        cache = None
+        if not args.no_solve_cache:
+            deployment = getattr(args, "deployment_selection", None)
+            signature = solver_signature(
+                _replay_args_for_episode(args, episode_indices[0]),
+                deployment_path=deployment.path if deployment is not None else None,
+            )
+            cache = resources.enter_context(
+                open_solve_cache(source_root, robot=args.embodiment, signature=signature)
+            )
+        args.presolved = presolve_episodes(
+            args, list(episode_indices), jobs=args.jobs, cache=cache
+        )
+        args.solve_cache = cache
 
     for position, src_idx in enumerate(episode_indices, start=1):
         print(f"\nEpisode {position}/{len(episode_indices)}  (source ep {src_idx})")

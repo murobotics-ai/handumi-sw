@@ -17,10 +17,12 @@ import contextlib
 import hashlib
 import io
 import json
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zipfile import BadZipFile, ZipFile
 
 import jax
 import jax.numpy as jnp
@@ -1211,6 +1213,58 @@ def write_screening_report(path: str | Path, payload: dict[str, Any]) -> Path:
     return output
 
 
+class SolveCache:
+    """Index a screening NPZ once, reading only the requested trajectory."""
+
+    def __init__(self, archive: ZipFile):
+        self._archive = archive
+        self._fields: dict[str, list[str]] = {}
+        for name in archive.namelist():
+            episode, sep, field = name.partition("/")
+            if sep and field.endswith(".npy"):
+                self._fields.setdefault(episode, []).append(field[:-4])
+
+    def __contains__(self, episode: int) -> bool:
+        return "qpos" in self._fields.get(str(episode), ())
+
+    def load(self, episode: int) -> dict[str, np.ndarray] | None:
+        if episode not in self:
+            return None
+        rollout = {}
+        try:
+            for field in self._fields[str(episode)]:
+                with self._archive.open(f"{episode}/{field}.npy") as member:
+                    rollout[field] = np.lib.format.read_array(
+                        member, allow_pickle=False
+                    )
+        except (OSError, ValueError, EOFError, BadZipFile):
+            return None
+        return rollout
+
+
+@contextlib.contextmanager
+def open_solve_cache(
+    root: str | Path, *, robot: str, signature: str
+) -> Iterator[SolveCache | None]:
+    """Open a conversion-scoped cache after the dataset and robot screening gate."""
+    try:
+        report = json.loads(
+            screening_report_path(root, robot).read_text(encoding="utf-8")
+        )
+        archive = (
+            ZipFile(solve_cache_path(root, robot))
+            if report.get("solver_signature") == signature
+            else None
+        )
+    except (OSError, json.JSONDecodeError, BadZipFile):
+        archive = None
+    if archive is None:
+        yield None
+    else:
+        with archive:
+            yield SolveCache(archive)
+
+
 def load_cached_solve(
     root: str | Path,
     *,
@@ -1218,31 +1272,9 @@ def load_cached_solve(
     episode: int,
     signature: str,
 ) -> dict[str, np.ndarray] | None:
-    """Return a previously solved rollout, or None when it cannot be trusted.
-
-    Freshness of the dataset and of the robot geometry is already enforced by
-    the screening gate, so this only has to confirm the solver settings match
-    and that this episode is present.
-    """
-    report_path = screening_report_path(root, robot)
-    cache_path = solve_cache_path(root, robot)
-    if not report_path.is_file() or not cache_path.is_file():
-        return None
-    try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if report.get("solver_signature") != signature:
-        return None
-    try:
-        with np.load(cache_path, allow_pickle=False) as archive:
-            prefix = f"{episode}/"
-            keys = [name for name in archive.files if name.startswith(prefix)]
-            if not any(name == f"{prefix}qpos" for name in keys):
-                return None
-            return {name[len(prefix) :]: archive[name] for name in keys}
-    except (OSError, ValueError):
-        return None
+    """Read a single screened trajectory without retaining the archive."""
+    with open_solve_cache(root, robot=robot, signature=signature) as cache:
+        return cache.load(episode) if cache is not None else None
 
 
 def _fmt_deg(value: Any) -> str:
