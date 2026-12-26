@@ -4,10 +4,13 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 from handumi.dataset.analysis import (
+    _state_action_alignment,
     analyze_dataset,
     load_analysis_report,
     render_analysis_markdown,
@@ -103,3 +106,45 @@ def test_analysis_merges_quality_rejections_and_round_trips_report(
     # The producer is named so a merged review says which dimension objected.
     assert finding["source"] == "quality"
     assert load_analysis_report(report_path) == report
+
+
+@pytest.mark.parametrize("width", [2, -1])
+def test_alignment_across_batches_handles_nonfinite_components(
+    tmp_path: Path, width: int
+) -> None:
+    chunk = tmp_path / "data" / "chunk-000"
+    chunk.mkdir(parents=True)
+    vector = pa.list_(pa.float32(), width)
+    rows = [[1.0, 2.0]] * 8192
+    table = pa.table(
+        {
+            "observation.state": pa.array(
+                rows + [[None, 5.0], [np.inf, 4.0]], type=vector
+            ),
+            "action": pa.array(rows + [[2.0, -3.0], [np.inf, 4.0]], type=vector),
+        }
+    )
+    pq.write_table(table, chunk / "file-000.parquet")
+    info = {"features": {"observation.state": {"shape": [2]}, "action": {"shape": [2]}}}
+
+    assert _state_action_alignment(tmp_path, info) == {
+        "comparable": True,
+        "rows": 8194,
+        "finite_rows": 8192,
+        "exact_equal_rows": 8193,
+        "exact_equal_fraction": 8193 / 8194,
+        "max_abs_difference": 8.0,
+    }
+
+
+@pytest.mark.parametrize("prefix", [1, 8192])
+def test_alignment_rejects_ragged_vectors(tmp_path: Path, prefix: int) -> None:
+    chunk = tmp_path / "data" / "chunk-000"
+    chunk.mkdir(parents=True)
+    rows = [[1.0]] * prefix + [[2.0, 3.0, 4.0]]
+    table = pa.table({"observation.state": rows, "action": rows})
+    pq.write_table(table, chunk / "file-000.parquet")
+    info = {"features": {"observation.state": {"shape": [2]}, "action": {"shape": [2]}}}
+
+    with pytest.raises(ValueError, match="Inconsistent vector widths"):
+        _state_action_alignment(tmp_path, info)

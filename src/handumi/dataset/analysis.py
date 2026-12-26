@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from handumi.dataset.paths import portable_path
@@ -508,6 +509,20 @@ def _core_feature_statistics(root: Path, info: dict[str, Any]) -> dict[str, Any]
     return result
 
 
+def _vector_rows(column: pa.Array) -> np.ndarray:
+    """Read a dense vector column without boxing each component in Python."""
+    if isinstance(column, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)):
+        if column.null_count:
+            raise ValueError("Missing vector in state/action data")
+        lengths = column.value_lengths().to_numpy()
+        if not np.all(lengths == lengths[0]):
+            raise ValueError("Inconsistent vector widths in state/action data")
+        values = column.flatten()
+        if pa.types.is_floating(values.type) or pa.types.is_integer(values.type):
+            return np.asarray(values, dtype=np.float64).reshape(len(column), -1)
+    return np.asarray(column.to_pylist(), dtype=np.float64)
+
+
 def _state_action_alignment(root: Path, info: dict[str, Any]) -> dict[str, Any]:
     features = info.get("features", {})
     state = features.get("observation.state")
@@ -524,21 +539,29 @@ def _state_action_alignment(root: Path, info: dict[str, Any]) -> dict[str, Any]:
     exact_rows = 0
     max_difference = 0.0
     finite_difference_found = False
+    columns = ["observation.state", "action"]
     for path in data_files:
-        table = pq.read_table(path, columns=["observation.state", "action"])
-        states = np.asarray(table["observation.state"].to_pylist(), dtype=np.float64)
-        actions = np.asarray(table["action"].to_pylist(), dtype=np.float64)
-        rows += len(states)
-        finite = np.isfinite(states).all(axis=1) & np.isfinite(actions).all(axis=1)
-        finite_rows += int(finite.sum())
-        exact_rows += int(np.all(states == actions, axis=1).sum())
-        finite_values = np.isfinite(states) & np.isfinite(actions)
-        if np.any(finite_values):
-            finite_difference_found = True
-            max_difference = max(
-                max_difference,
-                float(np.max(np.abs(states[finite_values] - actions[finite_values]))),
-            )
+        with pq.ParquetFile(path) as parquet:
+            widths = None
+            for batch in parquet.iter_batches(batch_size=8192, columns=columns):
+                if not batch.num_rows:
+                    continue
+                states = _vector_rows(batch["observation.state"])
+                actions = _vector_rows(batch["action"])
+                batch_widths = (states.shape[1], actions.shape[1])
+                if widths is not None and widths != batch_widths:
+                    raise ValueError("Inconsistent vector widths in state/action data")
+                widths = batch_widths
+                rows += len(states)
+                finite_values = np.isfinite(states) & np.isfinite(actions)
+                finite_rows += int(finite_values.all(axis=1).sum())
+                exact_rows += int(np.all(states == actions, axis=1).sum())
+                if np.any(finite_values):
+                    finite_difference_found = True
+                    difference = states[finite_values] - actions[finite_values]
+                    max_difference = max(
+                        max_difference, float(np.max(np.abs(difference)))
+                    )
     return {
         "comparable": True,
         "rows": rows,
