@@ -79,6 +79,7 @@ from handumi.dataset.screening import (
 )
 from handumi.dataset.tabular import row_scalar
 from handumi.retargeting.handumi_to_robot import (
+    VR_TO_ROBOT,
     local_frame_adapter,
     local_relative_robot_target_pose7,
     raw_state_pose7_pair,
@@ -829,8 +830,22 @@ def solve_joint_trajectory_from_raw_states(
             max_reach=cfg.max_reach,
         )
     else:
-        left_adapter = local_frame_adapter(first_left_pose7, home_left_pose7)
-        right_adapter = local_frame_adapter(first_right_pose7, home_right_pose7)
+        # Meta poses are already stored in robot axes; only PICO needs the map.
+        world_map = (
+            VR_TO_ROBOT
+            if args.controller_device == "pico"
+            else np.eye(3, dtype=np.float32)
+        )
+        left_adapter = local_frame_adapter(
+            first_left_pose7,
+            home_left_pose7,
+            source_world_to_robot_world=world_map,
+        )
+        right_adapter = local_frame_adapter(
+            first_right_pose7,
+            home_right_pose7,
+            source_world_to_robot_world=world_map,
+        )
 
     qs: list[np.ndarray] = []
     left_targets: list[np.ndarray] = []
@@ -1431,6 +1446,10 @@ def _convert(resources: ExitStack) -> None:
         except (OSError, ValueError) as exc:
             parser.error(f"Could not resolve source Controller->TCP calibration: {exc}")
         print(f"Controller->TCP: {args.controller_tcp_selection.source}")
+    else:
+        from handumi.scripts.replay.replay_in_sim import _resolved_controller_device
+
+        args.controller_device = _resolved_controller_device(args, source_info)
     total_source_episodes = int(source_info.get("total_episodes", 0))
     dataset_fps = int(source_info.get("fps", 30))
 
